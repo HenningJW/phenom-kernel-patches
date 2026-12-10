@@ -1,19 +1,68 @@
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
-index ef8a61ce4..acb74a839 100644
+index ef8a61c..e023f3f 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
-@@ -909,6 +909,21 @@ static int amdgpu_cs_parser_bos(struct amdgpu_cs_parser *p,
+@@ -42,6 +42,46 @@
+ #include "amdgpu_ras.h"
+ #include "amdgpu_hmm.h"
+ 
++#include <linux/moduleparam.h>
++
++/*
++ * Runtime switch for the userptr fast path in amdgpu_cs_parser_bos():
++ * /sys/module/amdgpu/parameters/userptr_fastpath (root writes 0 or 1), or
++ * amdgpu.userptr_fastpath=1 on the kernel command line / in modprobe.d.
++ * Off by default: every submission then faults in and compares the userptr
++ * pages as the stock driver does.
++ */
++static bool amdgpu_userptr_fastpath;
++
++static int amdgpu_userptr_fastpath_set(const char *val,
++				       const struct kernel_param *kp)
++{
++	bool on, was = READ_ONCE(amdgpu_userptr_fastpath);
++	int r;
++
++	/* a bare "amdgpu.userptr_fastpath" on the command line means on */
++	r = kstrtobool(val ? val : "1", &on);
++	if (r)
++		return r;
++	/* writers are serialized by the kernel's parameter lock */
++	WRITE_ONCE(amdgpu_userptr_fastpath, on);
++	if (on && !was)
++		pr_warn("userptr fast path on: unchanged userptr pages are not re-checked per submission (weakens a security check)\n");
++	else if (!on && was)
++		pr_info("userptr fast path off\n");
++	return 0;
++}
++
++static const struct kernel_param_ops amdgpu_userptr_fastpath_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = amdgpu_userptr_fastpath_set,
++	.get = param_get_bool,
++};
++module_param_cb(userptr_fastpath, &amdgpu_userptr_fastpath_ops,
++		&amdgpu_userptr_fastpath, 0644);
++MODULE_PARM_DESC(userptr_fastpath,
++		 "Skip re-checking userptr pages unchanged since the last submission; weakens a security check (0 = off (default), 1 = on)");
++
+ /*
+  * Maximum IB length (dwords) for rings whose emit_ib packet format
+  * documents a 20-bit size field.
+@@ -909,6 +949,23 @@ static int amdgpu_cs_parser_bos(struct amdgpu_cs_parser *p,
  			goto out_free_user_pages;
  		}
  
-+		/* The pages the last submission used are still the backing
-+		 * pages when the MMU notifier has seen no invalidation since:
-+		 * skip faulting in and comparing every page again (a large
-+		 * imported host allocation costs a walk of all its pages per
-+		 * submission otherwise). amdgpu_cs_submit() checks the sequence
-+		 * again under the notifier lock, as for a fresh range.
++		/* With the userptr_fastpath switch on: the pages the last
++		 * submission used are still the backing pages when the MMU
++		 * notifier has seen no invalidation since, so skip faulting in
++		 * and comparing every page again (a large imported host
++		 * allocation costs a walk of all its pages per submission
++		 * otherwise). amdgpu_cs_submit() checks the sequence again
++		 * under the notifier lock, as for a fresh range.
 +		 */
-+		if (bo->userptr_seq_set &&
++		if (READ_ONCE(amdgpu_userptr_fastpath) &&
++		    bo->userptr_seq_set &&
 +		    !mmu_interval_read_retry(&bo->notifier, bo->userptr_seq)) {
 +			e->range->hmm_range.notifier = &bo->notifier;
 +			e->range->hmm_range.notifier_seq = bo->userptr_seq;
@@ -24,7 +73,7 @@ index ef8a61ce4..acb74a839 100644
  		r = amdgpu_ttm_tt_get_user_pages(bo, e->range);
  		if (r)
  			goto out_free_user_pages;
-@@ -1325,7 +1340,13 @@ static int amdgpu_cs_submit(struct amdgpu_cs_parser *p,
+@@ -1325,7 +1382,17 @@ static int amdgpu_cs_submit(struct amdgpu_cs_parser *p,
  	 */
  	r = 0;
  	amdgpu_bo_list_for_each_userptr_entry(e, p->bo_list) {
@@ -32,23 +81,28 @@ index ef8a61ce4..acb74a839 100644
 +		bool valid = amdgpu_hmm_range_valid(e->range);
 +
 +		r |= !valid;
-+		/* the BO's pages are those of this range's sequence now */
-+		e->bo->userptr_seq_set = valid;
-+		if (valid)
++		/* The BO's pages are those of this range's sequence now.
++		 * Remember it only while the fast path is on, so switching it
++		 * off drops every remembered sequence on the next submission.
++		 */
++		e->bo->userptr_seq_set = valid &&
++					 READ_ONCE(amdgpu_userptr_fastpath);
++		if (e->bo->userptr_seq_set)
 +			e->bo->userptr_seq = e->range->hmm_range.notifier_seq;
  		amdgpu_hmm_range_free(e->range);
  		e->range = NULL;
  	}
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
-index ff11a0903..d655dbda8 100644
+index ff11a09..443f9e9 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
-@@ -116,6 +116,11 @@ struct amdgpu_bo {
+@@ -116,6 +116,12 @@ struct amdgpu_bo {
  
  #ifdef CONFIG_MMU_NOTIFIER
  	struct mmu_interval_notifier	notifier;
 +	/* userptr: notifier sequence of the pages the last submission used
-+	 * (amdgpu_cs.c); valid while userptr_seq_set and no invalidation since
++	 * (amdgpu_cs.c, only with its userptr_fastpath switch on); valid
++	 * while userptr_seq_set and no invalidation since
 +	 */
 +	unsigned long			userptr_seq;
 +	bool				userptr_seq_set;

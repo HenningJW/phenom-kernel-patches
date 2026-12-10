@@ -33,6 +33,19 @@ imports its whole 3.2 GB guest heap, and on the Phenom its render thread spent ~
 notifier has seen no invalidation since, the walk is skipped; `amdgpu_cs_submit()` still checks the sequence under the
 notifier lock as for a fresh range.
 
+**Runtime switch.** The fast path is **off by default**: until you switch it on, every submission does the full walk
+and comparison like the stock driver. Switch it as root while the system runs (no reboot, no module reload):
+
+    echo 1 > /sys/module/amdgpu/parameters/userptr_fastpath   # on, e.g. right before starting a game
+    echo 0 > /sys/module/amdgpu/parameters/userptr_fastpath   # off again when you're done
+    cat /sys/module/amdgpu/parameters/userptr_fastpath        # Y or N
+
+Each change is logged in `dmesg` (a warning when it goes on). Switching it off also forgets every remembered sequence
+at the BO's next submission, so turning it on again starts from a full walk. To have it on from boot instead, put
+`options amdgpu userptr_fastpath=1` in a file in `/etc/modprobe.d/` (rebuild the initramfs if amdgpu is in it) or add
+`amdgpu.userptr_fastpath=1` to the kernel command line. Only root can write the file; it is the same kind of switch
+as amdgpu's other module parameters (`modinfo -p amdgpu | grep userptr`).
+
 **Measured** (Power Moon Recomp 0.2.1-k10, same spot, `ODYSSEY_VK_PROF=1`, 2-second windows):
 
 | | stock amdgpu | patched |
@@ -54,7 +67,8 @@ Written for 7.3.3 (`drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c`, `amdgpu_object.h`);
     curl -LO https://raw.githubusercontent.com/deadlynch/phenom-kernel-patches/main/amdgpu-userptr-fastpath.sh
     sudo sh amdgpu-userptr-fastpath.sh install      # shows the warning, asks you to type "yes", builds and installs
     sudo reboot
-    sh amdgpu-userptr-fastpath.sh status            # what is installed and which amdgpu is loaded
+    sh amdgpu-userptr-fastpath.sh status            # what is installed, which amdgpu is loaded, fast path on/off
+    echo 1 | sudo tee /sys/module/amdgpu/parameters/userptr_fastpath   # switch the fast path on (off after boot)
     sudo sh amdgpu-userptr-fastpath.sh uninstall && sudo reboot   # back to your distribution's amdgpu
 
 What `install` does:

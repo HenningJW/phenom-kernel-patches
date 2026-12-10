@@ -9,6 +9,12 @@
 #
 # Reboot after install and uninstall. After a kernel update the new kernel has the stock module: run install again.
 #
+# The fast path is OFF after boot (the module then behaves like the stock one). Switch it at runtime, as root:
+#   echo 1 > /sys/module/amdgpu/parameters/userptr_fastpath    on (e.g. before starting a game)
+#   echo 0 > /sys/module/amdgpu/parameters/userptr_fastpath    off again
+# or keep it on from boot with "options amdgpu userptr_fastpath=1" in /etc/modprobe.d/ (or amdgpu.userptr_fastpath=1
+# on the kernel command line).
+#
 # WARNING: the patch weakens a security check in the amdgpu driver; the amdgpu maintainer rejected the same change
 # upstream ("it leads to security issues"). Read https://github.com/deadlynch/phenom-kernel-patches before using it.
 #
@@ -34,21 +40,70 @@ conf() { grep -E "^$1=" "$BUILD/.config" 2>/dev/null | cut -d= -f2- | tr -d '"';
 write_patch() {
 cat > "$1" <<'PATCH_END'
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
-index ef8a61ce4..acb74a839 100644
+index ef8a61c..e023f3f 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
-@@ -909,6 +909,21 @@ static int amdgpu_cs_parser_bos(struct amdgpu_cs_parser *p,
+@@ -42,6 +42,46 @@
+ #include "amdgpu_ras.h"
+ #include "amdgpu_hmm.h"
+ 
++#include <linux/moduleparam.h>
++
++/*
++ * Runtime switch for the userptr fast path in amdgpu_cs_parser_bos():
++ * /sys/module/amdgpu/parameters/userptr_fastpath (root writes 0 or 1), or
++ * amdgpu.userptr_fastpath=1 on the kernel command line / in modprobe.d.
++ * Off by default: every submission then faults in and compares the userptr
++ * pages as the stock driver does.
++ */
++static bool amdgpu_userptr_fastpath;
++
++static int amdgpu_userptr_fastpath_set(const char *val,
++				       const struct kernel_param *kp)
++{
++	bool on, was = READ_ONCE(amdgpu_userptr_fastpath);
++	int r;
++
++	/* a bare "amdgpu.userptr_fastpath" on the command line means on */
++	r = kstrtobool(val ? val : "1", &on);
++	if (r)
++		return r;
++	/* writers are serialized by the kernel's parameter lock */
++	WRITE_ONCE(amdgpu_userptr_fastpath, on);
++	if (on && !was)
++		pr_warn("userptr fast path on: unchanged userptr pages are not re-checked per submission (weakens a security check)\n");
++	else if (!on && was)
++		pr_info("userptr fast path off\n");
++	return 0;
++}
++
++static const struct kernel_param_ops amdgpu_userptr_fastpath_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = amdgpu_userptr_fastpath_set,
++	.get = param_get_bool,
++};
++module_param_cb(userptr_fastpath, &amdgpu_userptr_fastpath_ops,
++		&amdgpu_userptr_fastpath, 0644);
++MODULE_PARM_DESC(userptr_fastpath,
++		 "Skip re-checking userptr pages unchanged since the last submission; weakens a security check (0 = off (default), 1 = on)");
++
+ /*
+  * Maximum IB length (dwords) for rings whose emit_ib packet format
+  * documents a 20-bit size field.
+@@ -909,6 +949,23 @@ static int amdgpu_cs_parser_bos(struct amdgpu_cs_parser *p,
  			goto out_free_user_pages;
  		}
  
-+		/* The pages the last submission used are still the backing
-+		 * pages when the MMU notifier has seen no invalidation since:
-+		 * skip faulting in and comparing every page again (a large
-+		 * imported host allocation costs a walk of all its pages per
-+		 * submission otherwise). amdgpu_cs_submit() checks the sequence
-+		 * again under the notifier lock, as for a fresh range.
++		/* With the userptr_fastpath switch on: the pages the last
++		 * submission used are still the backing pages when the MMU
++		 * notifier has seen no invalidation since, so skip faulting in
++		 * and comparing every page again (a large imported host
++		 * allocation costs a walk of all its pages per submission
++		 * otherwise). amdgpu_cs_submit() checks the sequence again
++		 * under the notifier lock, as for a fresh range.
 +		 */
-+		if (bo->userptr_seq_set &&
++		if (READ_ONCE(amdgpu_userptr_fastpath) &&
++		    bo->userptr_seq_set &&
 +		    !mmu_interval_read_retry(&bo->notifier, bo->userptr_seq)) {
 +			e->range->hmm_range.notifier = &bo->notifier;
 +			e->range->hmm_range.notifier_seq = bo->userptr_seq;
@@ -59,7 +114,7 @@ index ef8a61ce4..acb74a839 100644
  		r = amdgpu_ttm_tt_get_user_pages(bo, e->range);
  		if (r)
  			goto out_free_user_pages;
-@@ -1325,7 +1340,13 @@ static int amdgpu_cs_submit(struct amdgpu_cs_parser *p,
+@@ -1325,7 +1382,17 @@ static int amdgpu_cs_submit(struct amdgpu_cs_parser *p,
  	 */
  	r = 0;
  	amdgpu_bo_list_for_each_userptr_entry(e, p->bo_list) {
@@ -67,23 +122,28 @@ index ef8a61ce4..acb74a839 100644
 +		bool valid = amdgpu_hmm_range_valid(e->range);
 +
 +		r |= !valid;
-+		/* the BO's pages are those of this range's sequence now */
-+		e->bo->userptr_seq_set = valid;
-+		if (valid)
++		/* The BO's pages are those of this range's sequence now.
++		 * Remember it only while the fast path is on, so switching it
++		 * off drops every remembered sequence on the next submission.
++		 */
++		e->bo->userptr_seq_set = valid &&
++					 READ_ONCE(amdgpu_userptr_fastpath);
++		if (e->bo->userptr_seq_set)
 +			e->bo->userptr_seq = e->range->hmm_range.notifier_seq;
  		amdgpu_hmm_range_free(e->range);
  		e->range = NULL;
  	}
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
-index ff11a0903..d655dbda8 100644
+index ff11a09..443f9e9 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
-@@ -116,6 +116,11 @@ struct amdgpu_bo {
+@@ -116,6 +116,12 @@ struct amdgpu_bo {
  
  #ifdef CONFIG_MMU_NOTIFIER
  	struct mmu_interval_notifier	notifier;
 +	/* userptr: notifier sequence of the pages the last submission used
-+	 * (amdgpu_cs.c); valid while userptr_seq_set and no invalidation since
++	 * (amdgpu_cs.c, only with its userptr_fastpath switch on); valid
++	 * while userptr_seq_set and no invalidation since
 +	 */
 +	unsigned long			userptr_seq;
 +	bool				userptr_seq_set;
@@ -219,6 +279,8 @@ install_mod() {
   abuse it to make the GPU read or write memory it shouldn't. Use it only on a single-user
   gaming PC, keep a known-good kernel in the boot menu, and know how to undo it:
       sudo sh amdgpu-userptr-fastpath.sh uninstall && sudo reboot
+  The fast path stays off until you switch it on (as root):
+      echo 1 > /sys/module/amdgpu/parameters/userptr_fastpath
   Your distribution's own changes to amdgpu (if any) are replaced by kernel.org's amdgpu.
 
 EOF
@@ -245,6 +307,7 @@ EOF
         say "warning: depmod still picks $(modinfo -n -k "$KERNEL" amdgpu); your depmod.d search order must put 'updates' first"
     initramfs
     say "installed for $KERNEL: reboot to load it (sudo reboot)"
+    say "the fast path is off after boot: echo 1 > /sys/module/amdgpu/parameters/userptr_fastpath (as root) turns it on"
 }
 
 uninstall_mod() {
@@ -272,6 +335,12 @@ status() {
         *) say "loaded: the kernel's own amdgpu" ;;
         esac
     else say "loaded: amdgpu is not loaded"; fi
+    sw=/sys/module/amdgpu/parameters/userptr_fastpath
+    if [ -r "$sw" ]; then
+        case $(cat "$sw") in Y) say "fast path: on ($sw)" ;; *) say "fast path: off ($sw)" ;; esac
+    elif [ -r /sys/module/amdgpu/taint ]; then
+        say "fast path: no switch in the loaded amdgpu (stock, or built from the patch before the switch existed)"
+    fi
 }
 
 case ${1:-} in
@@ -279,5 +348,5 @@ install) [ "${2:-}" = --yes ] && YES=1; install_mod ;;
 uninstall) uninstall_mod ;;
 status) status ;;
 build) check_kernel; SIGNED=yes; build "$PWD/$NAME-$KERNEL" ;;
-*) sed -n '2,13p' "$0"; exit 2 ;;
+*) sed -n '2,19p' "$0"; exit 2 ;;
 esac
