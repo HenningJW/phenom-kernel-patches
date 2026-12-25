@@ -103,9 +103,11 @@ check_kernel() {
     y) die "amdgpu is built into this kernel, not a module: rebuild the kernel with the patch instead (README)" ;;
     *) die "this kernel has no amdgpu driver" ;;
     esac
-    V=$(sed -n 's/^VERSION = //p' "$BUILD/Makefile"); P=$(sed -n 's/^PATCHLEVEL = //p' "$BUILD/Makefile")
-    S=$(sed -n 's/^SUBLEVEL = //p' "$BUILD/Makefile")
-    [ -n "$V" ] && [ -n "$P" ] || die "can't read the kernel version from $BUILD/Makefile"
+    MAKEFILE=$BUILD/Makefile
+    [ -n "$(sed -n 's/^VERSION = //p' "$MAKEFILE")" ] || [ ! -f "/lib/modules/$KERNEL/source/Makefile" ] || MAKEFILE=/lib/modules/$KERNEL/source/Makefile
+    V=$(sed -n 's/^VERSION = //p' "$MAKEFILE"); P=$(sed -n 's/^PATCHLEVEL = //p' "$MAKEFILE")
+    S=$(sed -n 's/^SUBLEVEL = //p' "$MAKEFILE")
+    [ -n "$V" ] && [ -n "$P" ] || die "can't read the kernel version from $MAKEFILE"
     BASE=$V.$P; [ "${S:-0}" = 0 ] || BASE=$V.$P.$S
     # A module has to be built with the compiler family and major version the kernel was built with: the kernel's
     # flags follow that compiler (a newer clang's flags stop an older one, -fms-anonymous-structs for one).
